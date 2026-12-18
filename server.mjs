@@ -11,12 +11,16 @@
  * Port:      4173 (matches playwright config)
  */
 import { createServer } from 'node:http';
-import { readFileSync, existsSync } from 'node:fs';
-import { extname, join, dirname } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { extname, resolve, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+const REAL_ROOT = realpathSync(__dirname);
 const PORT = 4173;
+const HOST = process.env.HOST || '127.0.0.1';
+const MAX_BODY_BYTES = 64 * 1024;
+const ALLOWED_STATIC_FILES = new Set(['index.html']);
 
 // ═══════════════════════════════════════════════════════════════════════
 // MODEL — lazy-init: downloaded once, cached forever
@@ -41,7 +45,7 @@ export const modelState = {
 let initPromise = null;
 
 export async function ensureModel() {
-  if (process.env.SWARM_FAKE) {
+  if (process.env.SWARM_FAKE === 'true') {
     modelState.status = 'fake';
     modelState.loaded = false;
     return;
@@ -341,23 +345,61 @@ const MIME = {
 // HTTP SERVER
 // ═══════════════════════════════════════════════════════════════════════
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy':
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+
+function isAllowedOrigin(origin, hostHeader) {
+  if (!origin) return false;
+  const configured = process.env.SWARM_ALLOWED_ORIGIN;
+  if (configured && origin === configured) return true;
+  if (!hostHeader) return false;
+  return origin === `http://${hostHeader}` || origin === `https://${hostHeader}`;
+}
+
 export function createApp() {
   return createServer(async (req, res) => {
-    // ── CORS (for local dev) ──
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    // ── Security headers ──
+    for (const [header, value] of Object.entries(SECURITY_HEADERS)) {
+      res.setHeader(header, value);
+    }
+    res.setHeader('Vary', 'Origin');
+
+    // ── CORS (same-origin or explicitly configured origin only) ──
+    const origin = req.headers.origin;
+    const originAllowed = isAllowedOrigin(origin, req.headers.host);
+    if (origin && originAllowed) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
 
     if (req.method === 'OPTIONS') {
+      if (origin && !originAllowed) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
       res.writeHead(204);
       res.end();
       return;
     }
 
+    const urlPath = (req.url || '/').split('?')[0];
+
     // ── GET /api/status ──
-    if (req.url === '/api/status') {
+    if (urlPath === '/api/status') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Method not allowed' }));
+        return;
+      }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({
+      res.end(req.method === 'HEAD' ? undefined : JSON.stringify({
         status: modelState.status,
         model: modelState.modelName || MODEL_NAME,
         loaded: modelState.loaded,
@@ -367,23 +409,73 @@ export function createApp() {
     }
 
     // ── POST /api/chat ──
-    if (req.url === '/api/chat') {
+    if (urlPath === '/api/chat') {
       if (req.method !== 'POST') {
         res.writeHead(405, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Method not allowed' }));
         return;
       }
 
-      let body = '';
-      req.on('data', (chunk) => { body += chunk; });
+      if (origin && !originAllowed) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Forbidden origin' }));
+        return;
+      }
+
+      const contentType = String(req.headers['content-type'] || '').toLowerCase();
+      if (!contentType.startsWith('application/json')) {
+        res.writeHead(415, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Content-Type must be application/json' }));
+        return;
+      }
+
+      const chunks = [];
+      let totalBytes = 0;
+      let aborted = false;
+
+      req.on('data', (chunk) => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BODY_BYTES) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' });
+          res.end(JSON.stringify({ error: 'Request body too large' }));
+          res.on('finish', () => req.destroy());
+          return;
+        }
+        chunks.push(chunk);
+      });
+
+      req.on('error', () => {
+        if (!res.writableEnded) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Request stream error' }));
+        }
+      });
+
       req.on('end', async () => {
+        if (aborted) return;
         try {
+          const body = Buffer.concat(chunks).toString('utf8');
           const parsed = JSON.parse(body);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+            return;
+          }
+
+          if (parsed.message !== undefined && parsed.message !== null && typeof parsed.message !== 'string') {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'message must be a string' }));
+            return;
+          }
+
           const message = (parsed.message || '').trim();
           const userId = parsed.userId !== undefined && parsed.userId !== null
             ? String(parsed.userId) : 'anonymous';
           const sessionId = parsed.sessionId !== undefined && parsed.sessionId !== null
             ? String(parsed.sessionId) : 'default';
+          const mode = typeof parsed.mode === 'string' ? parsed.mode : null;
 
           if (!message) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -398,7 +490,7 @@ export function createApp() {
             return;
           }
 
-          const result = await runChat(message, userId, sessionId, parsed.mode || null);
+          const result = await runChat(message, userId, sessionId, mode);
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(result));
@@ -407,8 +499,9 @@ export function createApp() {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Invalid JSON body' }));
           } else {
+            console.error('[swarm] Chat handler error:', parseErr);
             res.writeHead(500, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: parseErr.message }));
+            res.end(JSON.stringify({ error: 'Internal server error' }));
           }
         }
       });
@@ -416,28 +509,67 @@ export function createApp() {
     }
 
     // ── Static files ──
-    let path = req.url.split('?')[0];
-    try { path = decodeURIComponent(path); } catch { /* malformed */ }
-    if (path === '/' || path === '') path = '/index.html';
-    const filePath = join(__dirname, path);
-
-    if (!filePath.startsWith(__dirname)) {
-      res.writeHead(403);
-      res.end('Forbidden');
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405);
+      res.end('Method Not Allowed');
       return;
     }
 
-    if (!existsSync(filePath)) {
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(urlPath);
+    } catch {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+
+    if (decodedPath.includes('\0')) {
+      res.writeHead(400);
+      res.end('Bad Request');
+      return;
+    }
+
+    const relativePath = (decodedPath === '/' || decodedPath === '')
+      ? 'index.html'
+      : (decodedPath.startsWith('/') ? decodedPath.slice(1) : decodedPath);
+
+    if (!ALLOWED_STATIC_FILES.has(relativePath)) {
       res.writeHead(404);
       res.end('Not Found');
       return;
     }
 
-    const ext = extname(filePath);
-    const contentType = MIME[ext] || 'application/octet-stream';
-    const content = readFileSync(filePath);
-    res.writeHead(200, { 'Content-Type': contentType });
-    res.end(content);
+    const candidatePath = resolve(REAL_ROOT, relativePath);
+    if (!candidatePath.startsWith(REAL_ROOT + sep)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+
+    try {
+      const realFilePath = realpathSync(candidatePath);
+      if (!realFilePath.startsWith(REAL_ROOT + sep) || !statSync(realFilePath).isFile()) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+
+      const ext = extname(realFilePath);
+      const contentType = MIME[ext] || 'application/octet-stream';
+      const content = readFileSync(realFilePath);
+      res.writeHead(200, { 'Content-Type': contentType });
+      res.end(req.method === 'HEAD' ? undefined : content);
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        res.writeHead(404);
+        res.end('Not Found');
+      } else {
+        console.error('[swarm] Static file error:', err);
+        res.writeHead(500);
+        res.end('Internal Server Error');
+      }
+    }
   });
 }
 
@@ -450,8 +582,8 @@ const isMain =
 
 if (isMain) {
   const server = createApp();
-  server.listen(PORT, () => {
-    console.log(`[swarm] Server → http://localhost:${PORT}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`[swarm] Server → http://${HOST}:${PORT}`);
     // ensureModel checks SWARM_FAKE internally and sets state accordingly
     ensureModel().catch(() => {});
   });
