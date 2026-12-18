@@ -682,4 +682,150 @@ test.describe.serial('HTTP-level integration (real mode, injected state)', () =>
 
     server.close();
   });
+
+  // ────────────────────────────────────────────────────────────────────
+  // 9. SECURITY HARDENING TESTS
+  // ────────────────────────────────────────────────────────────────────
+
+  function rawRequest(reqPath, { method = 'GET', headers = {}, body = null } = {}) {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { hostname: '127.0.0.1', port, path: reqPath, method, headers },
+        (res) => {
+          let raw = '';
+          res.on('data', (chunk) => { raw += chunk; });
+          res.on('end', () => {
+            resolve({ status: res.statusCode, headers: res.headers, body: raw });
+          });
+        },
+      );
+      req.on('error', reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+  }
+
+  test('static server serves only index.html and blocks sensitive files, directories, and traversal', async () => {
+    await startServer();
+
+    const rootRes = await rawRequest('/');
+    expect(rootRes.status).toBe(200);
+    expect(rootRes.headers['content-type']).toContain('text/html');
+    expect(rootRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(rootRes.headers['x-frame-options']).toBe('DENY');
+    expect(rootRes.headers['referrer-policy']).toBe('no-referrer');
+    expect(rootRes.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+
+    const indexRes = await rawRequest('/index.html');
+    expect(indexRes.status).toBe(200);
+
+    for (const blocked of [
+      '/server.mjs',
+      '/package.json',
+      '/package-lock.json',
+      '/.env',
+      '/.git/config',
+      '/.git',
+      '/tests',
+      '/../etc/passwd',
+      '/..%2fpackage.json',
+    ]) {
+      const res = await rawRequest(blocked);
+      expect(res.status, `expected ${blocked} to be blocked`).toBe(404);
+    }
+
+    const malformed = await rawRequest('/%E0%A4%A');
+    expect(malformed.status).toBe(400);
+
+    const nullByte = await rawRequest('/index.html%00.txt');
+    expect(nullByte.status).toBe(400);
+
+    const badMethod = await rawRequest('/index.html', { method: 'POST' });
+    expect(badMethod.status).toBe(405);
+
+    server.close();
+  });
+
+  test('CORS blocks untrusted cross-origin requests and allows same-origin', async () => {
+    modelState.status = 'ready';
+    modelState.loaded = true;
+    modelState.session = { prompt: async () => 'ok' };
+    modelState.LlamaChatSession = null;
+    modelState.context = null;
+    modelState.sequence = null;
+    modelState.modelName = 'test-model';
+
+    await startServer();
+
+    const evilPreflight = await rawRequest('/api/chat', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example' },
+    });
+    expect(evilPreflight.status).toBe(403);
+    expect(evilPreflight.headers['access-control-allow-origin']).toBeUndefined();
+
+    const evilPost = await rawRequest('/api/chat', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'hi' }),
+    });
+    expect(evilPost.status).toBe(403);
+    expect(evilPost.headers['access-control-allow-origin']).toBeUndefined();
+
+    const sameOrigin = `http://127.0.0.1:${port}`;
+    const goodPost = await rawRequest('/api/chat', {
+      method: 'POST',
+      headers: {
+        Origin: sameOrigin,
+        Host: `127.0.0.1:${port}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message: 'hi' }),
+    });
+    expect(goodPost.status).toBe(200);
+    expect(goodPost.headers['access-control-allow-origin']).toBe(sameOrigin);
+    expect(goodPost.headers['vary']).toBe('Origin');
+
+    server.close();
+  });
+
+  test('POST /api/chat enforces Content-Type, body size cap, and JSON payload types', async () => {
+    modelState.status = 'ready';
+    modelState.loaded = true;
+    modelState.session = { prompt: async () => 'ok' };
+    modelState.LlamaChatSession = null;
+    modelState.context = null;
+    modelState.sequence = null;
+    modelState.modelName = 'test-model';
+
+    await startServer();
+
+    const wrongCt = await rawRequest('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ message: 'hi' }),
+    });
+    expect(wrongCt.status).toBe(415);
+
+    for (const payload of ['null', '[]', '"hello"', '{"message":123}', '{"message":{}}']) {
+      const badPayload = await rawRequest('/api/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      });
+      expect(badPayload.status, `payload ${payload} should return 400`).toBe(400);
+    }
+
+    const oversized = await rawRequest('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: 'A'.repeat(70 * 1024) }),
+    });
+    expect(oversized.status).toBe(413);
+
+    server.close();
+  });
 });
