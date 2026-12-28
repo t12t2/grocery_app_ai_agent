@@ -792,6 +792,46 @@ test.describe.serial('HTTP-level integration (real mode, injected state)', () =>
     server.close();
   });
 
+  test('rejects untrusted Host headers (DNS rebinding) and allows local or configured hosts', async () => {
+    await startServer();
+    const previousOrigin = process.env.SWARM_ALLOWED_ORIGIN;
+
+    try {
+      delete process.env.SWARM_ALLOWED_ORIGIN;
+
+      for (const host of ['rebind.example', 'localhost.rebind.example', '127.0.0.1.rebind.example']) {
+        const authority = `${host}:${port}`;
+        const status = await rawRequest('/api/status', { headers: { Host: authority } });
+        expect(status.status, `expected Host ${host} to be blocked`).toBe(403);
+
+        const chat = await rawRequest('/api/chat', {
+          method: 'POST',
+          headers: {
+            Host: authority,
+            Origin: `http://${authority}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ message: 'hi' }),
+        });
+        expect(chat.status).toBe(403);
+        expect(chat.headers['access-control-allow-origin']).toBeUndefined();
+      }
+
+      for (const host of ['localhost', '127.0.0.1', '[::1]', '192.168.1.20']) {
+        const res = await rawRequest('/api/status', { headers: { Host: `${host}:${port}` } });
+        expect(res.status, `expected Host ${host} to be allowed`).toBe(200);
+      }
+
+      process.env.SWARM_ALLOWED_ORIGIN = 'https://swarm.example';
+      const configured = await rawRequest('/api/status', { headers: { Host: 'swarm.example' } });
+      expect(configured.status).toBe(200);
+    } finally {
+      if (previousOrigin === undefined) delete process.env.SWARM_ALLOWED_ORIGIN;
+      else process.env.SWARM_ALLOWED_ORIGIN = previousOrigin;
+      server.close();
+    }
+  });
+
   test('POST /api/chat enforces Content-Type, body size cap, and JSON payload types', async () => {
     modelState.status = 'ready';
     modelState.loaded = true;
