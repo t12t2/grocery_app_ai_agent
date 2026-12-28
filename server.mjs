@@ -11,6 +11,7 @@
  * Port:      4173 (matches playwright config)
  */
 import { createServer } from 'node:http';
+import { isIP } from 'node:net';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { extname, resolve, dirname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -353,6 +354,21 @@ const SECURITY_HEADERS = {
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 };
 
+// DNS rebinding makes a hostile page same-origin with this server, so Host must be
+// checked too. Rebinding needs a DNS name, so IP literals are safe to accept.
+function isAllowedHost(hostHeader) {
+  if (!hostHeader) return false;
+  try {
+    const { hostname } = new URL(`http://${hostHeader}`);
+    if (hostname === 'localhost' || isIP(hostname.replace(/^\[|\]$/g, ''))) return true;
+    if (hostname === HOST.toLowerCase()) return true;
+    const configured = process.env.SWARM_ALLOWED_ORIGIN;
+    return Boolean(configured) && hostname === new URL(configured).hostname;
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedOrigin(origin, hostHeader) {
   if (!origin) return false;
   const configured = process.env.SWARM_ALLOWED_ORIGIN;
@@ -368,6 +384,12 @@ export function createApp() {
       res.setHeader(header, value);
     }
     res.setHeader('Vary', 'Origin');
+
+    if (!isAllowedHost(req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden host' }));
+      return;
+    }
 
     // ── CORS (same-origin or explicitly configured origin only) ──
     const origin = req.headers.origin;
